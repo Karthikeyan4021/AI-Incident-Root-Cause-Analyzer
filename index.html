@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Incident Root-Cause Analyzer</title>
+<style>
+:root{--bg:#f3f5f8;--card:#fff;--ink:#182533;--acc:#245bc4;--bad:#c73b32;--warn:#a66a00;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10161f;--card:#1a2330;--ink:#e6edf5;--acc:#86adff;--bad:#ff8279;--warn:#f2bd55;color-scheme:dark}}
+body{margin:0 auto;max-width:760px;padding:20px 16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+button{margin:0 8px 8px 0;padding:10px 16px;font:600 1rem system-ui;border:0;border-radius:8px;background:var(--acc);color:var(--bg)}
+section{background:var(--card);padding:12px;margin:12px 0;border-radius:8px;overflow-x:auto}
+svg{width:100%;height:50px;fill:none;stroke:var(--acc);stroke-width:1.5}
+.bad{color:var(--bad)}.bad svg{stroke:var(--bad)}.warn{color:var(--warn)}.warn svg{stroke:var(--warn)}
+</style>
+</head>
+<body>
+<h1>AI Incident Root-Cause Analyzer</h1>
+<p>Simulates a microservice failure, detects latency anomalies and traces them through the dependency graph to the likely cause.</p>
+<button id="sim">Simulate incident</button><button id="bench">Run 1,000-incident benchmark</button>
+<div id="out" aria-live="polite"></div>
+<script id="app">
+// service -> services it calls
+const G={gateway:["orders","search"],orders:["payments","inventory"],search:["ranking","inventory"],payments:["database"],inventory:["database"],ranking:["cache"],database:[],cache:[]};
+const S=Object.keys(G),N=120;
+const rng=seed=>()=>(seed=(seed*48271)%2147483647)/2147483647;
+function simulate(seed){
+  const r=rng(seed*7919+1);r();r();
+  const root=S[Math.floor(r()*S.length)],start=60+Math.floor(r()*20),data={};
+  const hop={[root]:0};
+  for(let k=0;k<4;k++)S.forEach(s=>G[s].forEach(d=>{if(d in hop&&!(s in hop))hop[s]=hop[d]+1}));
+  // an unrelated noisy service acts as a distractor
+  const lasting=r()<.2,quiet=S.filter(s=>!(s in hop)),noisy=quiet[Math.floor(r()*quiet.length)];
+  S.forEach(s=>data[s]=Array.from({length:N},(_,t)=>{
+    let v=100+(r()-.5)*16;
+    if(s in hop&&t>=start+hop[s]*3)v+=80*(1+hop[s]*.35)*(.7+r()*.6);
+    if(s===noisy&&t>=start-8&&(lasting||t<start+12))v+=220;
+    return v;
+  }));
+  return{root,data};
+}
+const median=a=>{const x=[...a].sort((p,q)=>p-q);return x[x.length>>1]};
+// robust z-score against a healthy baseline window
+function detect(series){
+  const base=series.slice(0,40),m=median(base),mad=median(base.map(v=>Math.abs(v-m)))||1;
+  const z=series.map(v=>(v-m)/(1.4826*mad));
+  const onset=z.findIndex((v,i)=>i>=40&&v>4&&z[i+1]>4&&z[i+2]>4);
+  const active=median(z.slice(-10))>4;
+  return{onset,active,peak:Math.max(...z.slice(40))};
+}
+const reaches=(a,b)=>a===b||G[a].some(d=>reaches(d,b));
+function analyse(data,filter=true){
+  const info={};S.forEach(s=>info[s]=detect(data[s]));
+  const bad=S.filter(s=>info[s].onset>=0&&(!filter||info[s].active));
+  const first=Math.min(...bad.map(s=>info[s].onset));
+  const ranked=bad.map(s=>{
+    const coverage=bad.filter(a=>reaches(a,s)).length/bad.length;
+    const deepest=G[s].some(d=>bad.includes(d))?0:1;
+    const early=1/(1+(info[s].onset-first)/10);
+    return{s,coverage,deepest,early,score:.6*coverage+.25*deepest+.15*early};
+  }).sort((a,b)=>b.score-a.score);
+  const baseline=[...bad].sort((a,b)=>info[b].peak-info[a].peak)[0];
+  return{info,ranked,baseline};
+}
+function benchmark(n){
+  let graph=0,base=0,raw=0;
+  for(let i=1;i<=n;i++){const x=simulate(i),r=analyse(x.data);graph+=r.ranked[0]?.s===x.root;base+=r.baseline===x.root;raw+=analyse(x.data,false).ranked[0]?.s===x.root}
+  return{graph:100*graph/n,base:100*base/n,raw:100*raw/n};
+}
+if(typeof document!=="undefined"){
+  const $=id=>document.getElementById(id);
+  let seed=Date.now()%100000;
+  $("sim").onclick=()=>{
+    const x=simulate(++seed),r=analyse(x.data),top=r.ranked[0];
+    const pct=v=>Math.round(v*100)+"%";
+    let h=`<section><h2>Likely root cause: ${top.s}</h2><p>It explains ${pct(top.coverage)} of anomalous services${top.deepest?" and none of its own dependencies are anomalous":""}. Injected fault: ${x.root}.</p><p>A “biggest spike” rule would pick ${r.baseline}.</p><ol>${r.ranked.map(c=>`<li>${c.s}: score ${c.score.toFixed(2)}</li>`).join("")}</ol></section>`;
+    S.forEach(s=>{
+      const max=Math.max(...x.data[s],300),pts=x.data[s].map((v,i)=>`${i*5},${48-v/max*46}`).join(" ");
+      const c=s===top.s?"bad":r.ranked.some(c=>c.s===s)?"warn":"";
+      h+=`<section class="${c}"><b>${s}</b> calls ${G[s].join(", ")||"nothing"}<svg viewBox="0 0 600 50" preserveAspectRatio="none"><polyline points="${pts}"/></svg></section>`;
+    });
+    $("out").innerHTML=h;
+  };
+  $("bench").onclick=()=>{
+    const b=benchmark(1000);
+    $("out").innerHTML=`<section><h2>Top-1 accuracy on 1,000 simulated incidents</h2><p>Graph-based ranking: ${b.graph.toFixed(1)}%</p><p>Without the transient filter: ${b.raw.toFixed(1)}%</p><p>Biggest-spike baseline: ${b.base.toFixed(1)}%</p></section>`;
+  };
+  $("sim").onclick();
+}
+</script>
+</body>
+</html>
